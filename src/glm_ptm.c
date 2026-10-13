@@ -58,12 +58,19 @@
 #define LAYR   3
 #define FLAG   4
 #define PTID   5
+#define GRP    6   // which phyto group/species this particle belongs to (aed_phyto_abm.F90 GRP=7, 1-indexed)
 
 #define MASS   0
 #define DIAM   1
 #define DENS   2
 #define VVEL   3
 #define HGHT   4
+
+// Width of the host-owned "environment" block above (MASS..HGHT), i.e. the offset at which
+// the AED particle state variables begin. Must match n_ptm_env in libaed-api/src/aed_ptm.F90,
+// which allocates ptm_env as (groups, particles, n_ptm_env + n_ptm_vars) - the array this
+// file aliases. Valid third indices are therefore 0 .. PTM_ENV_NVARS+Num_PTM_Vars-1.
+#define PTM_ENV_NVARS 5
 
 
 
@@ -73,22 +80,174 @@
 AED_REAL get_particle_density(AED_REAL particle_density);
 AED_REAL get_particle_diameter(AED_REAL particle_diameter);
 AED_REAL get_settling_velocity(AED_REAL settling_velocity);
-AED_REAL random_walk(AED_REAL dt, AED_REAL Height, AED_REAL K_z, AED_REAL K_prime_z, AED_REAL vvel);
+AED_REAL move_particle(AED_REAL dt_secs, AED_REAL Height, AED_REAL K_z, AED_REAL K_prime_z, AED_REAL vvel, AED_REAL rand_draw);
+static AED_REAL draw_height_in_range(AED_REAL lo, AED_REAL hi);
+static int ptm_next_free_slot(int pg, int max_particle_num);
 
 /*============================================================================*/
 
 //CONSTANTS
-int num_particle_grp=1;
 AED_REAL init_depth_min=0.0;
 AED_REAL init_depth_max=2.0;
-AED_REAL ptm_time_step=1/60;
+AED_REAL ptm_time_step=60.0;   // PTM substep duration in SECONDS; must evenly
+                               // divide the host timestep dt (see do_ptm_update())
 AED_REAL ptm_diffusivity=1e-6;
+
+// Boundary condition types
+#define BC_CLAMP      1
+#define BC_REFLECTIVE 2
 
 // VARIABLES
 LOGICAL sed_deactivation = FALSE;
 CINTEGER num_particle_groups = 1;
 
+/* Seed for the RNG used by particle placement and the vertical random walk, and (via the
+ * matching BIND(C) declaration in glm_api_aed.F90) for the Fortran intrinsic RNG used by
+ * the ABM's stochastic mortality and trait mutation - so one namelist knob drives both.
+ *
+ * A fixed non-zero default makes runs REPRODUCIBLE out of the box. Previously glm_main.c
+ * seeded from time(NULL) before the namelist was even read, while the Fortran RNG was
+ * never seeded at all: the model was half wall-clock-random and half frozen, and no two
+ * runs were comparable. Set to 0 in &particles to seed from the wall clock instead, which
+ * is only wanted when deliberately generating ensemble members. */
+CINTEGER particle_random_seed = 20250723;
+// Particle boundary conditions (1 = clamping, 2 = reflective)
+int upper_boundary_cond = BC_CLAMP;   // surface
+// lower_boundary_cond also governs what happens when the area-ratio settling
+// probability triggers (the particle "hits a2" - see the (a1-a2)/a1 check in
+// do_ptm_update()). CLAMP (default): today's behavior - the particle is
+// flagged BED but its height is left where it already is (a2's height).
+// REFLECTIVE: the particle instead bounces back to prev_height, undoing this
+// substep's downward step, same distance it fell.
+int lower_boundary_cond = BC_CLAMP;   // bottom
+
 /*============================================================================*/
+
+/******************************************************************************
+ *                                                                            *
+ *    Draw a height in [lo, hi], weighted by dMphLevelArea WITHIN that        *
+ *    range, for redistributing a particle inside a mixing zone. A physically *
+ *    thick mixed layer can span a real change in lake cross-sectional area   *
+ *    from its top to its bottom (e.g. a layer straddling the thermocline in  *
+ *    a basin that narrows with depth); drawing uniformly in HEIGHT within    *
+ *    the layer implicitly assumes constant particle density per unit height  *
+ *    regardless of that area change, i.e. treats the layer as a box. This    *
+ *    instead biases the draw toward heights with more cross-sectional area,  *
+ *    via the same inverse-CDF technique, restricted to [lo, hi] instead of   *
+ *    the whole water column - and re-weighting the partial 0.1 m bins at     *
+ *    both the lo and hi ends by how much of each is actually inside         *
+ *    [lo, hi], not just a single partial bin at one end.                    *
+ *                                                                            *
+ ******************************************************************************/
+static AED_REAL draw_height_in_range(AED_REAL lo, AED_REAL hi)
+{
+    static AED_REAL *cdf = NULL;
+    static AED_REAL *bnd = NULL;
+    int i_lo, i_hi, n, k;
+    AED_REAL total = 0.0;
+    AED_REAL u, bin_lo_cdf, frac, result;
+
+    if (hi <= lo) return lo;
+
+    if (cdf == NULL) {
+        cdf = malloc(Nmorph * sizeof(AED_REAL));
+        bnd = malloc((Nmorph + 1) * sizeof(AED_REAL));
+    }
+
+    i_lo = (int)(lo * 10.0);
+    i_hi = (int)(hi * 10.0);
+    if (i_lo < 0) i_lo = 0;
+    if (i_hi >= Nmorph) i_hi = Nmorph - 1;
+    if (i_lo > i_hi) i_lo = i_hi;
+    n = i_hi - i_lo + 1;
+
+    // Bin boundaries: bnd[0]=lo, bnd[n]=hi, interior ones on the 0.1 m grid - so
+    // the first and last bins are only as wide as the part of [lo,hi] they cover.
+    bnd[0] = lo;
+    for (k = 1; k < n; k++) bnd[k] = (AED_REAL)(i_lo + k) / 10.0;
+    bnd[n] = hi;
+
+    for (k = 0; k < n; k++) {
+        AED_REAL w = dMphLevelArea[i_lo + k];   // area per FULL 0.1 m band
+        if (w < 0.0) w = 0.0;
+        w *= (bnd[k+1] - bnd[k]) * 10.0;        // scale to this bin's actual (sub-)width
+        if (w < 0.0) w = 0.0;
+        total += w;
+        cdf[k] = total;
+    }
+
+    if (total <= 0.0) {
+        // Degenerate (zero-area range): fall back to uniform, same as the old behavior.
+        u = (AED_REAL)rand() / RAND_MAX;
+        return lo + u * (hi - lo);
+    }
+
+    u = ((AED_REAL)rand() / RAND_MAX) * total;
+    for (k = 0; k < n; k++)
+        if (u <= cdf[k]) break;
+    if (k >= n) k = n - 1;
+
+    bin_lo_cdf = (k == 0) ? 0.0 : cdf[k-1];
+    frac = (cdf[k] > bin_lo_cdf) ? (u - bin_lo_cdf) / (cdf[k] - bin_lo_cdf) : 0.0;
+    result = bnd[k] + frac * (bnd[k+1] - bnd[k]);
+
+    if (result < lo) result = lo;
+    if (result > hi) result = hi;
+    return result;
+}
+/*++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++*/
+
+
+/******************************************************************************
+ *                                                                            *
+ *    Free-slot search for the domain's single particle group (pg=0 - every   *
+ *    PTM consumer in this codebase already only ever operates on pg=0;       *
+ *    species identity is instead a per-particle attribute set from           *
+ *    num_phytos in AED's &aed_phyto_abm namelist, not a separate GLM         *
+ *    particle group).                                                        *
+ *                                                                            *
+ *    A slot is "free" when STAT==0 && FLAG==EXIT(3). Every place that sets   *
+ *    STAT=0 pairs it with FLAG=EXIT(3) EXCEPT do_ptm_update()'s              *
+ *    sed_deactivation branch, which leaves FLAG=BED and so deliberately      *
+ *    keeps those slots out of circulation.                                   *
+ *                                                                            *
+ *    The particle array is its own bookkeeping: there is no separate free    *
+ *    list to keep in sync with it, so the two cannot disagree. (A FIFO queue *
+ *    shared with aed_phyto_abm.F90 over BIND(C) was tried and removed - it   *
+ *    made allocation O(1) but coupled the two languages, and forced the      *
+ *    Fortran death paths to recover a global slot number from PTID because   *
+ *    their loop index is layer-local, which caused a real bug.)              *
+ *                                                                            *
+ *    ptm_search_cursor resumes the scan where the previous one stopped,      *
+ *    wrapping once. It matters because allocation happens in bursts -        *
+ *    init_particle_num slots in a single startup call, and one per new       *
+ *    particle on every inflow step - and restarting from 0 each time would   *
+ *    make a burst of K cost O(K*max_particle_num). It is only ever a hint:   *
+ *    every candidate is still tested against STAT/FLAG below, so a stale     *
+ *    cursor cannot return a slot that is not genuinely free.                 *
+ *                                                                            *
+ ******************************************************************************/
+static int ptm_search_cursor = 0;   // rolling start position - see below
+
+static int ptm_next_free_slot(int pg, int max_particle_num)
+{
+    int k, s;
+
+    if (max_particle_num <= 0) return -1;
+    if (ptm_search_cursor < 0 || ptm_search_cursor >= max_particle_num)
+        ptm_search_cursor = 0;
+
+    for (k = 0; k < max_particle_num; k++) {
+        s = ptm_search_cursor;
+        ptm_search_cursor++;
+        if (ptm_search_cursor >= max_particle_num) ptm_search_cursor = 0;
+        if (_PTM_Stat(pg,s,STAT) == 0 && _PTM_Stat(pg,s,FLAG) == EXIT)
+            return s;
+    }
+    return -1;
+}
+/*++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++*/
+
 
 /******************************************************************************
  *                                                                            *
@@ -153,6 +312,10 @@ void ptm_init_glm()
       }
     }
 
+    // Every slot above was just set to STAT=0, FLAG=EXIT(3), i.e. the whole pool
+    // is free; ptm_next_free_slot() reads that state directly, so there is nothing
+    // further to initialise here.
+
     // Set initial active particle height within the water column
     upper_height = Lake[surfLayer].Height - init_depth_min;
      if(upper_height > Lake[surfLayer].Height){
@@ -182,41 +345,74 @@ void ptm_init_glm()
 void do_ptm_update()
 {
 //LOCALS
-    int p, tt, ij1, ij2, sub_steps, pg;
-    AED_REAL dt, K_z, K_above, K_prime_z;
+    int p, tt, ij1, ij2, sub_steps, pg, layr, lbe;
+    AED_REAL K_z, K_local, K_above, K_below, K_prime_z, dz, rand_draw, settling_efficiency_substep, ptm_dt_rem;
     float rand_float, prob, prev_height, x1, x2, y1, y2, a1, a2;
 
 /*----------------------------------------------------------------------------*/
 //BEGIN
     pg = 0;
 
-    // Loop through sub-timesteps, incrementing position
-    sub_steps = 60;
-    dt = 1;
-    for (tt = 0; tt < sub_steps; tt++) {
-        for (p = 0; p < max_particle_num; p++) {
-          if (_PTM_Stat(pg,p,STAT)>0) {
+    if (ptm_time_step <= 0.0) {
+        fprintf(stderr, "     ERROR: ptm_time_step must be > 0 seconds (namelist &particles)\n");
+        exit(1);
+    }
+    ptm_dt_rem = fmod(dt, ptm_time_step);
+    if (ptm_dt_rem > 1.0e-6 && (ptm_time_step - ptm_dt_rem) > 1.0e-6) {
+        fprintf(stderr, "     ERROR: host timestep dt=%.6f s is not evenly divisible "
+                         "by ptm_time_step=%.6f s (namelist &particles)\n", dt, ptm_time_step);
+        exit(1);
+    }
 
-            // printf("void do_ptm_update() %d %f \n"  , _PTM_Stat(pg,p,STAT),_PTM_Vars(pg,p,HGHT));
+    sub_steps = (int)(dt / ptm_time_step + 0.5);   // round-to-nearest; exact per the check above
+    settling_efficiency_substep = 1.0 - exp(-settling_efficiency * (ptm_time_step / 86400.0));
+
+    ptm_update_layerid();
+
+    for (tt = 0; tt < sub_steps; tt++) {
+      for (p = 0; p < max_particle_num; p++) {
+        if (_PTM_Stat(pg,p,STAT)>0) {
+
+            layr = _PTM_Stat(pg,p,LAYR);
+
+            K_z = Lake[layr].Epsilon;
+            if (K_z < ptm_diffusivity) K_z = ptm_diffusivity;
+
+            if(layr == surfLayer){
+                // No layer above surfLayer to sample (Lake[surfLayer+1] would be out of
+                // bounds), so there is no gradient to compute - zero is the correct
+                // K_prime_z here, not a special case. The `continue` this replaced,
+                // though, skipped past move_particle() below entirely: every surface-layer
+                // particle received NO diffusion, NO settling, and NEVER reached the
+                // BED/SCUM boundary checks further down, for the whole run. That silently
+                // froze the surface population and excluded it from settling regardless
+                // of species, physiology, or vertical velocity.
+                K_prime_z = 0;
+            } else {
+                K_above = Lake[layr+1].Epsilon;
+                if (K_above < ptm_diffusivity) K_above = ptm_diffusivity;
+                lbe = (layr-1 >= botmLayer) ? layr-1 : layr;
+                K_below = Lake[lbe].Epsilon;
+                if (K_below < ptm_diffusivity) K_below = ptm_diffusivity;
+                dz = Lake[layr+1].MeanHeight - Lake[lbe].MeanHeight;   // central spacing
+                if (fabs(dz) < 1.0e-6) dz = (dz < 0.0) ? -1.0e-6 : 1.0e-6;
+                K_prime_z = (K_above - K_below) / dz;                 // signed dK/dz (m/s)
+                K_local = K_z + K_prime_z * (_PTM_Vars(pg,p,HGHT) - Lake[layr].MeanHeight);
+                if (K_local < ptm_diffusivity) K_local = ptm_diffusivity;
+            }
 
             // Capture current height of particle to calculate probability of settling below
             prev_height = _PTM_Vars(pg,p,HGHT);
 
             // Update particle position based on diffusivity and vert velocity
             _PTM_Stat(pg,p,FLAG)= WATER;
-            K_z = Lake[_PTM_Stat(pg,p,LAYR)].Epsilon;
-            if (K_z < ptm_diffusivity) K_z = ptm_diffusivity;
 
-            if(_PTM_Stat(pg,p,LAYR) == surfLayer){
-                K_prime_z = 0;
-                continue;
-            } else {
-                K_above = Lake[_PTM_Stat(pg,p,LAYR)+1].Epsilon;
-                if (K_above < ptm_diffusivity) K_above = ptm_diffusivity;
-                K_prime_z = fabs(K_z - K_above);
+            rand_draw = -1.0 + 2.0*((AED_REAL)rand() / (AED_REAL)RAND_MAX);
+            _PTM_Vars(pg,p,HGHT) = move_particle(ptm_time_step,_PTM_Vars(pg,p,HGHT), K_local, K_prime_z, _PTM_Vars(pg,p,VVEL), rand_draw);
+
+            if(_PTM_Vars(pg,p,HGHT) < 0.0){
+                _PTM_Vars(pg,p,HGHT) = 0.0;
             }
-
-            _PTM_Vars(pg,p,HGHT) = random_walk(dt,_PTM_Vars(pg,p,HGHT), K_z, K_prime_z, _PTM_Vars(pg,p,VVEL));
 
             if (prev_height > _PTM_Vars(pg,p,HGHT)){
 
@@ -230,7 +426,7 @@ void do_ptm_update()
                 } else if (ij1 < 0 ) ij1 = 0;
                 a1 = MphLevelArea[ij1] + y1 * dMphLevelArea[ij1];
 
-                // Get area at depth of current particle height
+                // Get area at depth of current (already boundary-clamped) particle height
                 x2 = _PTM_Vars(pg,p,HGHT) * 10.0;
                 y2 = x2 - (int)(x2 / 1.0) * 1.0;
                 ij2 = (int)(x2 - y2) - 1;
@@ -240,32 +436,61 @@ void do_ptm_update()
                 } else if (ij2 < 0 ) ij2 = 0;
                 a2 = MphLevelArea[ij2] + y2 * dMphLevelArea[ij2];
 
-                // Calculate proportional difference between two areas
-                prob = (a1 - a2) / a1 * settling_efficiency;
+                // Calculate proportional difference between two areas.
+                prob = (a1 - a2) / a1;
 
-                // Bernoulli draw to determine if particle should be assigned as BED
-                rand_float = ((float)rand())/RAND_MAX;
-                if(rand_float < prob || _PTM_Vars(pg,p,HGHT) < 0.02){
-                    _PTM_Stat(pg,p,FLAG)= BED;
-                    if(_PTM_Vars(pg,p,HGHT)<0.0){
-                        _PTM_Vars(pg,p,HGHT)=0.0;
-                    }
-                    if(sed_deactivation){
+                // Bernoulli draw to determine if particle should be assigned as BED;
+                // if triggered, a second draw tests settling_efficiency_substep (this
+                // call's per-substep equivalent of the per-day settling_efficiency rate).
+                rand_float = (float)rand() / (float)RAND_MAX;
+                if(rand_float < prob){
+                    rand_float = (float)rand() / (float)RAND_MAX;
+                    if(rand_float < settling_efficiency_substep){
+                        _PTM_Stat(pg,p,FLAG) = BED;
+                        if(sed_deactivation){
                         _PTM_Stat(pg,p,STAT) = 0;
+                        // Zero the whole ABM state block (age, birth day, cumulative
+                        // C/N/P/Chl, division count, etc.), not just STAT. A deactivated
+                        // slot is exactly what ptm_addparticles()'s "free slot" search
+                        // looks for (STAT==0 && FLAG==... - see the free-slot test
+                        // there), so leaving its old life history behind means whatever
+                        // new particle reuses this slot inherits it, and can also trip
+                        // any "already seeded" guard in the biology that checks for
+                        // pre-existing C/num before initialising a fresh particle.
+                        for (int v = 0; v < Num_PTM_Vars; v++)
+                            _PTM_Vars(pg,p,PTM_ENV_NVARS + v) = 0.0;
+                        // Deactivated: stop visiting this particle for the remainder of
+                        // this call's substeps (the STAT>0 guard above skips it from here on).
+                        continue;
+                        }
+                    }else{
+                        if (lower_boundary_cond == BC_REFLECTIVE) {
+                        // Bounce back to prev_height - undo this substep's downward
+                        // step, the same distance the particle fell, instead of
+                        // resting at the height (a2) that triggered settling.
+                        _PTM_Vars(pg,p,HGHT) = prev_height;
+                        }
                     }
                 }
             }
 
-            // Determine if particle should be assigned as SCUM
+            // Apply the upper (lake surface) boundary condition.
+            //   upper_boundary_cond = 1 (clamp):     height set to the surface height (SCUM).
+            //   upper_boundary_cond = 2 (reflect):   height mirrored about the surface height.
             if(_PTM_Vars(pg,p,HGHT)>Lake[surfLayer].Height){
-                _PTM_Stat(pg,p,FLAG)= SCUM;                      // Maybe forming a scum layer
-                _PTM_Vars(pg,p,HGHT)=Lake[surfLayer].Height;
+                if (upper_boundary_cond == BC_REFLECTIVE) {
+                    // Mirror about the surface and remain in the water column.
+                    _PTM_Vars(pg,p,HGHT) = 2.0*Lake[surfLayer].Height - _PTM_Vars(pg,p,HGHT);
+                } else { /* BC_CLAMP (default) */
+                    // Determine if particle should be assigned as SCUM
+                    _PTM_Stat(pg,p,FLAG)= SCUM;                  // Maybe forming a scum layer
+                    _PTM_Vars(pg,p,HGHT)=Lake[surfLayer].Height;
+                }
             }
-          }
         }
+      }
+          ptm_update_layerid();
     }
-
-    ptm_update_layerid();     // assign layers to active particles
 }
 /*++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++*/
 
@@ -281,24 +506,21 @@ void ptm_redistribute(AED_REAL upper_height, AED_REAL lower_height)
 //LOCALS
     int p;
 
-    int rand_int, pg;
-    AED_REAL height_range;
+    int pg;
 
 /*----------------------------------------------------------------------------*/
 //BEGIN
-    // Get vertical range in the water column that mixed
-    height_range = upper_height - lower_height;
-
     pg = 0;
     // Check for active particles in the height range
     for (p = 0; p < max_particle_num; p++) {
         if (_PTM_Stat(pg,p,STAT)>0) {
             if (_PTM_Vars(pg,p,HGHT)>=lower_height && _PTM_Vars(pg,p,HGHT)<=upper_height ) {
-                // Particle is in the mixing zone, so re-position
-                rand_int = rand() % 100 + 1;                            // random draw from unit distribution
-                double random_double = (double)rand_int / 100;
-                random_double = random_double * height_range;                 // scale unit random to requested range
-                _PTM_Vars(pg,p,HGHT) = lower_height + random_double;
+                // Particle is in the mixing zone, so re-position, weighted by
+                // cross-sectional area within [lower_height, upper_height] rather
+                // than uniform: a thick mixing zone isn't a box, and a height with
+                // more lake area should hold more of the well-mixed particles, not
+                // the same density per unit height as a narrower part of the zone.
+                _PTM_Vars(pg,p,HGHT) = draw_height_in_range(lower_height, upper_height);
             }
         }
     }
@@ -329,18 +551,16 @@ void ptm_addparticles(int new_particles, int max_particle_num, AED_REAL upper_he
     n = 0;
 
     pg = 0;
-    // For each new particle, initialise their properties and height
-    for (p = 0 ; ; p++) {
-        if(n == new_particles){
-            break;
-        }
-
-        if(p >= max_particle_num){
+    // For each new particle, initialise their properties and height.
+    // ptm_next_free_slot() carries a rolling cursor across calls (see its header
+    // comment above), so allocating new_particles of them costs about one pass
+    // over the pool in total rather than one pass per particle.
+    for (n = 0; n < new_particles; n++) {
+        p = ptm_next_free_slot(pg, max_particle_num);
+        if (p < 0) {
             printf("ptm_addparticles(): WARNING no more available particles; skipping particle initialization");
             break;
         } else {
-            if( _PTM_Stat(pg,p,STAT) == 0 && _PTM_Stat(pg,p,FLAG) == 3){ // find the first inactive particles with EXIT flag
-                printf("ptm_addparticles() %d %d %d \n"  , p,n,new_particles);
                 _PTM_Stat(pg,p,STAT) = 1;
                 _PTM_Stat(pg,p,FLAG) = 0;
                 _PTM_Vars(pg,p,MASS) = 1.0;
@@ -353,7 +573,7 @@ void ptm_addparticles(int new_particles, int max_particle_num, AED_REAL upper_he
                    _PTM_Stat(pg,p,PTID) = p+1;
                 } else {
                    pid = (int) floor(_PTM_Stat(pg,p,PTID) / max_particle_num);
-                   _PTM_Stat(pg,p,PTID) = max_particle_num + pid*max_particle_num + (p+1 - pid*max_particle_num);
+                   _PTM_Stat(pg,p,PTID) = max_particle_num + pid*max_particle_num + (p+1);
                 }
 
                 // Assign particles initial height
@@ -361,10 +581,6 @@ void ptm_addparticles(int new_particles, int max_particle_num, AED_REAL upper_he
                 double random_double = (double)rand_int / 100;
                 random_double = random_double * height_range;           // scale unit random to requested range
                 _PTM_Vars(pg,p,HGHT) = lower_height + random_double;     // set particle height
-
-                // Adjust counter
-                n++;
-            }
         }
     }
 }
@@ -391,15 +607,27 @@ void ptm_removeparticles(int layer_id, AED_REAL delta_vol, AED_REAL layer_vol, i
     layer_prop = delta_vol / layer_vol;
     for (p = 0; p < max_particle_num; p++) {
         if(_PTM_Stat(pg,p,STAT) == 1 && _PTM_Stat(pg,p,LAYR) == layer_id){
-            rand_float = ((float)rand())/RAND_MAX;
+            rand_float = ((AED_REAL)rand())/RAND_MAX;
             if(rand_float <= layer_prop){
-                // If particle leaves through outflow, reset completely
+                // If particle leaves through outflow, reset completely.
+                //
+                // STAT==0 && FLAG==3 (EXIT) is exactly the free-slot test
+                // ptm_addparticles() looks for when seeding a new particle, so this
+                // slot WILL be reused. The comment here always said "reset completely",
+                // but the resets themselves were commented out below - so the departed
+                // particle's whole ABM life history (age, birth day, cumulative C fixed,
+                // division count, C/N/P/Chl state) survived into whatever new particle
+                // got the slot next, and a leftover C>0 && num>0 could make the biology's
+                // own seeding guard skip re-initialising the new occupant entirely.
+                // Zero the ABM block by loop (not by naming individual variables, which
+                // is exactly the mistake the commented-out lines below made - listing
+                // MASS/DIAM/DENS/VVEL while leaving every biology variable untouched).
+                // STAT=0 / FLAG=EXIT(3) is all that is needed to return the slot to
+                // circulation - ptm_next_free_slot() scans for exactly that.
                 _PTM_Stat(pg,p,STAT) = 0;
                 _PTM_Stat(pg,p,FLAG) = 3;
-                //_PTM_Vars(pg,p,MASS) = 0.0;
-                //_PTM_Vars(pg,p,DIAM) = 0.0;
-                //_PTM_Vars(pg,p,DENS) = 0.0;
-                //_PTM_Vars(pg,p,VVEL) = 0.0;
+                for (int v = 0; v < Num_PTM_Vars; v++)
+                    _PTM_Vars(pg,p,PTM_ENV_NVARS + v) = 0.0;
             }
         }
     }
@@ -453,21 +681,47 @@ void ptm_layershift(AED_REAL shift_height, AED_REAL shift_amount)
 void ptm_update_layerid()
 {
 //LOCALS
-    int p,i,pg;
+    int p, pg, layr;
+    AED_REAL hght;
 
 /*----------------------------------------------------------------------------*/
 //BEGIN
     pg = 0;
     for (p = 0; p < max_particle_num; p++) {
         if (_PTM_Stat(pg,p,STAT)>0) {
-            for (i = botmLayer; i < NumLayers; i++) {
-                if (_PTM_Vars(pg,p,HGHT)<Lake[i].Height) {
-                    _PTM_Stat(pg,p,LAYR) = i;
-                    _PTM_Stat(pg,p,IDX3) = i;
-                    _PTM_Stat(pg,p,IDX2) = 1;
-                    break; // get out of layer loop
-                }
-            }
+
+            hght = _PTM_Vars(pg,p,HGHT);
+            layr = _PTM_Stat(pg,p,LAYR);
+
+            // Hunt from the particle's own previous layer instead of rescanning from
+            // botmLayer every call: called every substep now, and a particle's height
+            // moves by only one move_particle() step (bounded diffusion + settling
+            // velocity * dt_secs) between calls, so it typically hasn't left its
+            // previous layer at all. Clamp first in case NumLayers changed (layer
+            // merge/split via check_layer_thickness()/check_layer_stability()/
+            // do_deep_mixing()) since LAYR was last set - the walk below still
+            // converges to the correct layer either way, just in more steps.
+            if (layr < botmLayer)      layr = botmLayer;
+            else if (layr > surfLayer) layr = surfLayer;
+
+            // Particle sank below its bracket: walk down.
+            while (layr > botmLayer && hght < Lake[layr-1].Height) layr--;
+            // Particle rose above its bracket: walk up. surfLayer absorbs the clamp
+            // case (do_ptm_update's upper_boundary_cond = BC_CLAMP sets HGHT exactly
+            // to Lake[surfLayer].Height, which is never strictly less than itself) -
+            // any particle not caught below belongs, by construction, in surfLayer.
+            while (layr < surfLayer && hght >= Lake[layr].Height) layr++;
+
+            _PTM_Stat(pg,p,LAYR) = layr;
+            /* IDX3 is the cell the Fortran side bins this particle into, and it
+             * is consumed 1-BASED there (aed_ptm.F90 guards on cell >= 1), while
+             * C layer indices are 0-based (botmLayer 0 vs 1 in glm.h). Passing a
+             * raw layr shifted every particle one layer down and made bottom-layer
+             * particles (layr = 0) fail the >= 1 guard entirely, so they were never
+             * binned and never had their physiology or environment updated.
+             * LAYR stays 0-based - it indexes Lake[] on this side.            */
+            _PTM_Stat(pg,p,IDX3) = layr + 1;
+            _PTM_Stat(pg,p,IDX2) = 1;
         }
     }
 }
@@ -476,32 +730,36 @@ void ptm_update_layerid()
 
 /******************************************************************************
  *                                                                            *
- *      This routine redistributes particles using a random walk function     *
+ *   This routine moves a particle by a random-walk diffusion step plus a     *
+ *   directional sinking/floating step (vvel * dt_secs)                       *
  *                                                                            *
  ******************************************************************************/
-AED_REAL random_walk(AED_REAL dt, AED_REAL Height, AED_REAL K_z, AED_REAL K_prime_z, AED_REAL vvel)
+AED_REAL move_particle(AED_REAL ptm_time_step, AED_REAL Height, AED_REAL K_z, AED_REAL K_prime_z, AED_REAL vvel, AED_REAL rand_draw)
 {
 //LOCALS
 
     AED_REAL updated_height;
-    AED_REAL del_t;
-    float random_float;
 
 /*----------------------------------------------------------------------------*/
 //BEGIN
 
-    del_t = dt*60; // number of minutes (dt) times seconds per minute
+    // rand_draw: a uniform draw in [-1,1], supplied by the caller (do_ptm_update).
 
-    random_float = -1+2*((float)rand())/RAND_MAX;            // random draw from uniform distribution [-1,1]
+    // Visser (1997) random-walk correction for depth-varying diffusivity:
+    //   z(t+dt) = z(t) + K'(z)*dt + R * sqrt(2 * K(z + 0.5*K'(z)*dt) * dt / r)
+    // K'(z) (K_prime_z, fixed to a proper signed dK/dHeight above in do_ptm_update())
+    // is the LOCAL RATE OF CHANGE of diffusivity, and K(...) is diffusivity EVALUATED AT
+    // A POSITION - GLM only hands this function per-layer diffusivity rather than a
+    // continuous profile, so K_z (the particle's current layer, already floored to
+    // ptm_diffusivity by the caller) stands in for that evaluation.
+    updated_height = Height + K_prime_z * ptm_time_step + rand_draw *
+    sqrt((2 * K_z * ptm_time_step) / (1.0/3)); // random walk
 
-    updated_height = Height + K_prime_z * Height * del_t + random_float *
-    sqrt((2 * K_z * (Height + 0.5 * K_prime_z * Height * del_t) * del_t) / (1.0/3)); // random walk
-
-    updated_height = updated_height + vvel * del_t;   // account for sinking/floating;
-                                                      // vvel is per second so needs to
-                                                      // be multiplied by del_t which
-                                                      // is number of seconds of random
-                                                      // walk timestep
+    updated_height = updated_height + vvel * ptm_time_step;   // account for sinking/floating;
+                                                        // vvel is per second so needs to
+                                                        // be multiplied by ptm_time_step, the
+                                                        // duration of this random walk
+                                                        // substep
 
     return updated_height;
 }
@@ -544,7 +802,7 @@ AED_REAL get_particle_diameter(AED_REAL particle_diameter)
 /*++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++*/
 
 
-static int h_id, m_id, d_id, dn_id, vv_id, par_id, tem_id, no3_id, nh4_id, frp_id, c_id, n_id, pho_id, chl_id, num_id, cdiv_id, topt_id, lnalphachl_id, stat_id, flag_id, ptid_id;
+static int h_id, m_id, d_id, dn_id, vv_id, par_id, tem_id, no3_id, nh4_id, frp_id, c_id, n_id, pho_id, chl_id, num_id, cdiv_id, topt_id, lnalphachl_id, rhochl_id, stat_id, flag_id, ptid_id, grp_id;
 static int set_no_p = -1;
 static size_t start[2],edges[2];
 
@@ -557,8 +815,8 @@ void ptm_write_glm(int ncid, int max_particle_num)
 {
 //LOCALS
     int p,pg;
-    AED_REAL *p_height, *mass, *diam, *density, *vvel, *par, *tem, *no3, *nh4, *frp, *c, *n, *pho, *chl, *num, *cdiv, *topt, *lnalphachl;
-    int *status, *flag, *ptid;
+    AED_REAL *p_height, *mass, *diam, *density, *vvel, *par, *tem, *no3, *nh4, *frp, *c, *n, *pho, *chl, *num, *cdiv, *topt, *lnalphachl, *rhochl;
+    int *status, *flag, *ptid, *grp;
 
 /*----------------------------------------------------------------------------*/
 //BEGIN
@@ -587,9 +845,11 @@ void ptm_write_glm(int ncid, int max_particle_num)
     cdiv  = malloc(max_particle_num*sizeof(AED_REAL));
     topt  = malloc(max_particle_num*sizeof(AED_REAL));
     lnalphachl  = malloc(max_particle_num*sizeof(AED_REAL));
+    rhochl  = malloc(max_particle_num*sizeof(AED_REAL));
     status  = malloc(max_particle_num*sizeof(int));
     flag  = malloc(max_particle_num*sizeof(int));
     ptid  = malloc(max_particle_num*sizeof(int));
+    grp  = malloc(max_particle_num*sizeof(int));
 
     for (p = 0; p < max_particle_num; p++) {
         p_height[p]         = _PTM_Vars(pg,p,HGHT);    //Particle[p].Height;                REAL
@@ -611,9 +871,11 @@ void ptm_write_glm(int ncid, int max_particle_num)
         cdiv[p]             = _PTM_Vars(pg,p,VVEL+12);  //internal C threshold for division; REAL
         topt[p]             = _PTM_Vars(pg,p,VVEL+13);  //particle temperature optimum;      REAL
         lnalphachl[p]       = _PTM_Vars(pg,p,VVEL+14); //ln alpha chl of particle;          REAL
+        rhochl[p]           = _PTM_Vars(pg,p,VVEL+15);
         status[p]           = _PTM_Stat(pg,p,STAT);    //Particle[p].Status;                INT
         flag[p]             = _PTM_Stat(pg,p,FLAG);    //Particle[p].Flag;                  INT
         ptid[p]             = _PTM_Stat(pg,p,PTID);    //Particle[p].PTID;                  INT
+        grp[p]              = _PTM_Stat(pg,p,GRP);     //Particle[p].Grp;                   INT (which phyto group/species)
     }
 
     nc_put_vara(ncid, h_id, start, edges, p_height);
@@ -634,9 +896,11 @@ void ptm_write_glm(int ncid, int max_particle_num)
     nc_put_vara(ncid, cdiv_id, start, edges, cdiv);
     nc_put_vara(ncid, topt_id, start, edges, topt);
     nc_put_vara(ncid, lnalphachl_id, start, edges, lnalphachl);
+    nc_put_vara(ncid, rhochl_id, start, edges, rhochl);
     nc_put_vara(ncid, stat_id, start, edges, status);
     nc_put_vara(ncid, flag_id, start, edges, flag);
     nc_put_vara(ncid, ptid_id, start, edges, ptid);
+    nc_put_vara(ncid, grp_id, start, edges, grp);
 
     free(p_height);
     free(mass);
@@ -656,9 +920,11 @@ void ptm_write_glm(int ncid, int max_particle_num)
     free(cdiv);
     free(topt);
     free(lnalphachl);
+    free(rhochl);
     free(status);
     free(flag);
     free(ptid);
+    free(grp);
 
     check_nc_error(nc_sync(ncid));
 }
@@ -696,10 +962,10 @@ void ptm_init_glm_output(int ncid, int time_dim)
    set_nc_attributes(ncid, dn_id, "g/m3", "Density of Particle" PARAM_FILLVALUE);
 
    check_nc_error(nc_def_var(ncid, "particle_vvel", NC_REALTYPE, 2, dims, &vv_id));
-   set_nc_attributes(ncid, vv_id, "m/s", "Settling Velocity of Particle" PARAM_FILLVALUE);
+   set_nc_attributes(ncid, vv_id, "m/day", "Settling Velocity of Particle (positive = upward)" PARAM_FILLVALUE);
 
    check_nc_error(nc_def_var(ncid, "particle_par", NC_REALTYPE, 2, dims, &par_id));
-   set_nc_attributes(ncid, par_id, "ummol m2 sec", "particle layer PAR" PARAM_FILLVALUE);
+   set_nc_attributes(ncid, par_id, "W/m2", "particle layer PAR" PARAM_FILLVALUE);
 
    check_nc_error(nc_def_var(ncid, "particle_tem", NC_REALTYPE, 2, dims, &tem_id));
    set_nc_attributes(ncid, tem_id, "degC", "particle layer temperature" PARAM_FILLVALUE);
@@ -737,14 +1003,21 @@ void ptm_init_glm_output(int ncid, int time_dim)
    check_nc_error(nc_def_var(ncid, "particle_lnalphachl", NC_REALTYPE, 2, dims, &lnalphachl_id));
    set_nc_attributes(ncid, lnalphachl_id, "(W m-2)-1(gChl molC)-1d-1", "slope of the P-I curve" PARAM_FILLVALUE);
 
+   check_nc_error(nc_def_var(ncid, "particle_rhochl", NC_REALTYPE, 2, dims, &rhochl_id));
+   set_nc_attributes(ncid, rhochl_id, "gChl/molC",
+       "carbon production allocated to Chl synthesis, carried over from the last daylight period" PARAM_FILLVALUE);
+
    check_nc_error(nc_def_var(ncid, "particle_status", NC_INT, 2, dims, &stat_id));
-   nc_put_att(ncid, stat_id, "long_name", NC_CHAR, 18, "Status of Particle");
+   nc_put_att_text(ncid, stat_id, "long_name", strlen("Status of Particle"), "Status of Particle");
 
    check_nc_error(nc_def_var(ncid, "particle_flag", NC_INT, 2, dims, &flag_id));
-   nc_put_att(ncid, flag_id, "long_name", NC_CHAR, 18, "Location Flag of Particle");
+   nc_put_att_text(ncid, flag_id, "long_name", strlen("Location Flag of Particle"), "Location Flag of Particle");
 
    check_nc_error(nc_def_var(ncid, "particle_ptid", NC_INT, 2, dims, &ptid_id));
-   nc_put_att(ncid, ptid_id, "long_name", NC_CHAR, 18, "ID of Particle");
+   nc_put_att_text(ncid, ptid_id, "long_name", strlen("ID of Particle"), "ID of Particle");
+
+   check_nc_error(nc_def_var(ncid, "particle_grp", NC_INT, 2, dims, &grp_id));
+   nc_put_att_text(ncid, grp_id, "long_name", strlen("Phyto group/species of Particle"), "Phyto group/species of Particle");
 
    define_mode_off(&ncid);
 }

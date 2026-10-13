@@ -95,6 +95,7 @@ AED_REAL crest_width = 6.0;
 AED_REAL crest_factor = 0.61;
 
 CLOGICAL single_layer_draw = FALSE;
+CLOGICAL subm_insert_above_surface = FALSE; //# submerged inflow above the surface: FALSE = dropped (legacy), TRUE = into the surface layer
 AED_REAL outflow_thick_limit = 100.0;
 
 CLOGICAL evap_from_file = FALSE;   // do we have evap values coming from a file
@@ -276,6 +277,14 @@ AED_REAL oxy_recirc_withdraw_height = 0.0;   //# Height above bottom to withdraw
 AED_REAL oxy_recirc_return_height = 0.0;     //# Height above bottom to return to (m)
 AED_REAL oxy_recirc_flow = 0.0;              //# Recirculation rate (m3/s)
 AED_REAL oxy_recirc_add = 0.0;                //# O2 mass loading rate (mass/day)
+AED_REAL oxy_recirc_factor = 1.0;             //# Multiplicative scale factor applied to
+                                               //# oxy_recirc_flow & oxy_recirc_add (mode 3)
+//# Optional return BAND (mode 3). When both are >= 0 and max > min, the returned
+//# water and its O2 dose are spread over every layer between these two heights,
+//# volume-weighted, instead of landing entirely in one layer. Negative = unset,
+//# which preserves the original single-layer behaviour exactly.
+AED_REAL oxy_recirc_return_height_min = -1.0; //# Bottom of the return band (m above bottom)
+AED_REAL oxy_recirc_return_height_max = -1.0; //# Top of the return band (m above bottom)
 
 //------------------------------------------------------------------------------
 // LITTORAL
@@ -291,7 +300,11 @@ AED_REAL particle_diameter = 1e-6;
 AED_REAL settling_velocity = 0.;
 //CLOGICAL do_particle_bgc = FALSE;
 int init_particle_num = 10;
-AED_REAL settling_efficiency = 1.;
+AED_REAL settling_efficiency = 0.;   // d-1; 0 = disabled. Was 1.0, meaning "always settle
+                                      // when triggered" under the old per-substep-probability
+                                      // semantics - now a per-day RATE (see do_ptm_update() in
+                                      // glm_ptm.c), so that old value would silently mean
+                                      // something very different (a 1/day settling rate).
 AED_REAL *inflow_conc = 0;    //# number of particles per cubic meter in the inflow
 
 partgroup *Particles = NULL;

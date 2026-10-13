@@ -162,6 +162,7 @@ extern AED_REAL crest_width;
 extern AED_REAL crest_factor;
 
 extern CLOGICAL single_layer_draw;
+extern CLOGICAL subm_insert_above_surface;
 extern AED_REAL outflow_thick_limit;
 
 extern CLOGICAL evap_from_file;
@@ -400,6 +401,9 @@ extern AED_REAL oxy_recirc_withdraw_height; //# height above bottom to withdraw 
 extern AED_REAL oxy_recirc_return_height;   //# height above bottom to return to (m)
 extern AED_REAL oxy_recirc_flow;            //# recirculation rate (m3/s, or from CSV)
 extern AED_REAL oxy_recirc_add;             //# O2 mass loading rate (mass/day, or from CSV)
+extern AED_REAL oxy_recirc_factor;          //# scale factor applied to oxy_recirc_flow & oxy_recirc_add
+extern AED_REAL oxy_recirc_return_height_min; //# bottom of the optional return band (m; <0 = unset)
+extern AED_REAL oxy_recirc_return_height_max; //# top of the optional return band (m; <0 = unset)
 
 /*----------------------------------------------------------------------------*/
 // DEBUGGING
