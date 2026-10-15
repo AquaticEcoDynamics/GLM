@@ -416,12 +416,13 @@ SUBROUTINE api_copy_from_zone(aedZones, n_zones, wheights, x_cc, x_cc_hz, x_diag
       IF ( aed_get_var(i, tvar) ) THEN
          IF ( tvar%var_type == V_DIAGNOSTIC .AND. tvar%sheet ) THEN
             j = j + 1
+            IF ( tvar%top ) CYCLE   ! surface diags: not zone-based
             IF ( tvar%rezero ) x_diag_hz(j) = 0.
+            DO zon=1,n_zones
+               x_diag_hz(j) = x_diag_hz(j) + z_diag_hz(j,zon) * (aedZones(zon)%z_env%z_area/area)
+            ENDDO
          ENDIF
       ENDIF
-   ENDDO
-   DO zon=1,n_zones
-      x_diag_hz = x_diag_hz + (z_diag_hz(:,zon) * (aedZones(zon)%z_env%z_area/area))
    ENDDO
 
 END SUBROUTINE api_copy_from_zone
