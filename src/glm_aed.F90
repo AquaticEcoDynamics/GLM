@@ -95,6 +95,28 @@ MODULE glm_aed
    AED_REAL,DIMENSION(:,:),ALLOCATABLE        :: cc_diag_old
    AED_REAL,DIMENSION(:),  ALLOCATABLE,TARGET :: cc_diag_hz
    AED_REAL,DIMENSION(:),  ALLOCATABLE        :: z_prev
+   !# Sheet diagnostics written by aed_calculate_surface this sub-step (air-water
+   !# fluxes such as OXY_oxy_atm). With sediment zones, copy_from_zone rebuilds
+   !# cc_diag_hz from the zone values, which never contain them; these are put
+   !# back afterwards (known issue K15).
+   AED_REAL,DIMENSION(:),  ALLOCATABLE        :: srf_diag_hz
+   LOGICAL, DIMENSION(:),  ALLOCATABLE        :: srf_diag_set
+   !# With split_factor > 1 the per-step (rezero) diagnostics are averaged over the
+   !# sub-steps, so the output holds the step's mean flux, not the last sub-step's
+   !# (known issue K18). rz_d / rz_s flag the rezero layer and sheet diagnostics that are rates (units
+   !# per time, e.g. mmol/m2/d); state-like diagnostics (mmol/m3, -, counts) keep the
+   !# end-of-step value, consistent with the states.
+   LOGICAL, DIMENSION(:),  ALLOCATABLE        :: rz_d, rz_s
+   AED_REAL,DIMENSION(:,:),ALLOCATABLE        :: acc_diag, acc_zdiag_hz
+   AED_REAL,DIMENSION(:),  ALLOCATABLE        :: acc_diag_hz
+   !# Deposition delivered to the zones' benthic pools (K19, K20): dep_lay(v, lev)
+   !# is the mass of water variable v that layer lev deposited on its bed strip
+   !# this step; routes (from aed_define_deposition) in this coupler's indices.
+   LOGICAL :: dep_set = .FALSE., dep_on = .FALSE.
+   AED_REAL,DIMENSION(:,:),ALLOCATABLE        :: dep_lay
+   INTEGER, DIMENSION(:),  ALLOCATABLE        :: rt_v, rt_b
+   AED_REAL,DIMENSION(:),  ALLOCATABLE        :: rt_s
+   INTEGER :: n_rt = 0
 
    !# Arrays for work, vertical movement, and cross-boundary fluxes
    AED_REAL,DIMENSION(:,:),ALLOCATABLE :: ws
@@ -163,6 +185,9 @@ MODULE glm_aed
 #endif
 
    LOGICAL :: reinited = .FALSE.
+   !# Per-zone benthic states from a restart file (n_vars_ben, n_zones), applied by
+   !# re_initialize right after it resets every zone from cc (K27).
+   AED_REAL,DIMENSION(:,:),ALLOCATABLE :: zone_ben_restart
 
    INTEGER :: n_aed_vars, n_vars, n_vars_ben, n_vars_diag, n_vars_diag_sheet
    INTEGER :: zone_var = 0
@@ -425,6 +450,8 @@ SUBROUTINE aed_init_glm(i_fname, len, NumWQ_Vars, NumWQ_Ben)                   &
    ALLOCATE(cc_diag_hz(n_vars_diag_sheet),stat=rc)
    IF (rc /= 0) STOP 'allocate_memory(): Error allocating (cc_diag_hz)'
    cc_diag_hz = zero_
+   ALLOCATE(srf_diag_hz(n_vars_diag_sheet), srf_diag_set(n_vars_diag_sheet))
+   srf_diag_hz = zero_ ; srf_diag_set = .FALSE.
 
    CALL set_c_wqdvars_ptr(cc_diag, cc_diag_hz, n_vars_diag, n_vars_diag_sheet)
 
@@ -851,6 +878,8 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
    AED_REAL :: min_C, surf, ratio, localext_post
    INTEGER  :: i, j, v, lev, split, k, j_d
    INTEGER  :: d_rz, sd_rz     ! rezero counters (independent of j_d / other index vars)
+   INTEGER  :: zon             ! zone index (deposition delivery, K19/K20)
+   AED_REAL :: zm              ! mass deposited in a zone (mmol)
    INTEGER, SAVE :: wlev_prev = 0
    LOGICAL  :: grid_changed
 
@@ -1020,6 +1049,8 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
       !# (3) Calculate source/sink terms due to the settling or rising of
       !# state variables in the water column (note that settling into benthos
       !# is done in aed_do_benthos)
+      IF ( .NOT. dep_set ) CALL setup_deposition()
+      IF ( dep_on ) dep_lay = zero_
       v = 0
       DO i=1,n_aed_vars
          IF ( aed_get_var(i, tv) ) THEN
@@ -1028,7 +1059,11 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
                !# only for state_vars that are not sheet, and also non-zero ws
                IF ( .NOT. ieee_is_nan(tv%mobility) .AND. SUM(ABS(ws(i, 1:wlev)))>zero_ ) THEN
                   min_C = tv%minimum
-                  CALL doMobility(wlev, dt, dz, area, lvol, ws(i, :), min_C, cc(v, :))
+                  IF ( dep_on ) THEN   !# also record what each layer deposits (K19, K20)
+                     CALL doMobilityDep(wlev, dt, dz, area, lvol, ws(i, :), min_C, cc(v, :), dep_lay(v, :))
+                  ELSE
+                     CALL doMobility(wlev, dt, dz, area, lvol, ws(i, :), min_C, cc(v, :))
+                  ENDIF
                ENDIF
             ENDIF
          ENDIF
@@ -1043,6 +1078,44 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
 
    IF (benthic_mode .GT. 1) &
       CALL calc_zone_areas(area, wlev, height(wlev))
+
+   !# Deliver this step's deposition to the zones' benthic pools (K19, K20): each
+   !# layer's deposit goes to the zones its bed strip lies in (zshare, the same
+   !# shares as the zone areas), so the pools gain what the water lost.
+   IF ( dep_on ) THEN
+      DO k = 1, n_rt
+         DO zon = 1, n_zones
+            IF ( theZones(zon)%zarea <= zero_ ) CYCLE
+            zm = zero_
+            DO lev = 1, wlev
+               zm = zm + dep_lay(rt_v(k), lev) * zshare(lev, zon)
+            ENDDO
+            z_cc(n_vars+rt_b(k), 1, zon) = z_cc(n_vars+rt_b(k), 1, zon) + rt_s(k) * zm / theZones(zon)%zarea
+         ENDDO
+      ENDDO
+   ENDIF
+
+   IF ( split_factor > 1 ) THEN
+      IF ( .NOT. ALLOCATED(rz_d) ) THEN
+         ALLOCATE(rz_d(n_vars_diag), rz_s(n_vars_diag_sheet))
+         rz_d = .FALSE. ; rz_s = .FALSE. ; d_rz = 0 ; sd_rz = 0
+         DO i = 1, n_aed_vars
+            IF ( aed_get_var(i, tv) ) THEN
+               IF ( tv%var_type == V_DIAGNOSTIC ) THEN
+                  IF ( tv%sheet ) THEN
+                     sd_rz = sd_rz + 1 ; rz_s(sd_rz) = tv%rezero .AND. is_rate_unit(tv%units)
+                  ELSE
+                     d_rz = d_rz + 1 ; rz_d(d_rz) = tv%rezero .AND. is_rate_unit(tv%units)
+                  ENDIF
+               ENDIF
+            ENDIF
+         ENDDO
+         ALLOCATE(acc_diag(SIZE(cc_diag,1), SIZE(cc_diag,2)), acc_diag_hz(SIZE(cc_diag_hz)))
+         IF ( benthic_mode .GT. 1 ) ALLOCATE(acc_zdiag_hz(SIZE(z_diag_hz,1), SIZE(z_diag_hz,2)))
+      ENDIF
+      acc_diag = zero_ ; acc_diag_hz = zero_
+      IF ( benthic_mode .GT. 1 ) acc_zdiag_hz = zero_
+   ENDIF
 
    DO split=1,split_factor
       IF (benthic_mode .GT. 1) &
@@ -1060,6 +1133,7 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
       uvb(:) = (par(:)/par_fraction) * uvb_fraction
 
       !# Time-integrate one biological time step
+      srf_diag_set = .FALSE.
       CALL calculate_fluxes(wlev)
 
       !# Update the water column layers
@@ -1073,6 +1147,9 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
 
          !# Distribute cc-sed benthic properties back into main cc array
          CALL copy_from_zone(n_aed_vars, cc, cc_diag, cc_diag_hz, wlev)
+         !# Restore the surface (air-water) sheet diagnostics that the zone
+         !# copy-back has just overwritten (K15)
+         WHERE (srf_diag_set) cc_diag_hz = srf_diag_hz
 
       ELSE
          cc(n_vars+1:n_vars+n_vars_ben, 1) = cc(n_vars+1:n_vars+n_vars_ben, 1) &
@@ -1089,13 +1166,39 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
       !     aed_update_column (column,layer_map,)
 
       CALL check_states(wlev)
+
+      IF ( split_factor > 1 ) THEN   !# accumulate this sub-step's diagnostics (K18)
+         acc_diag(:, 1:wlev) = acc_diag(:, 1:wlev) + cc_diag(:, 1:wlev)
+         acc_diag_hz = acc_diag_hz + cc_diag_hz
+         IF ( benthic_mode .GT. 1 ) acc_zdiag_hz = acc_zdiag_hz + z_diag_hz
+      ENDIF
    ENDDO
 
+   IF ( split_factor > 1 ) THEN
+      !# per-step diagnostics: the mean over the sub-steps (K18)
+      DO i = 1, SIZE(rz_d)
+         IF ( rz_d(i) ) cc_diag(i, 1:wlev) = acc_diag(i, 1:wlev) / split_factor
+      ENDDO
+      WHERE (rz_s) cc_diag_hz = acc_diag_hz / split_factor
+      IF ( benthic_mode .GT. 1 ) THEN
+         DO i = 1, SIZE(rz_s)
+            IF ( rz_s(i) ) z_diag_hz(i, :) = acc_zdiag_hz(i, :) / split_factor
+         ENDDO
+      ENDIF
+   ENDIF
+
    IF (.NOT. link_ext_par) THEN
+      !# extc is the host's ExtcCoefSW, used next by GLM to heat the water: it
+      !# carries the biotic extinction only with bioshade_feedback, otherwise
+      !# Kw alone (update_light gives AED the full extinction for its own light)
       localext_post = zero_
       DO i = 1, wlev - 1
-         CALL aed_light_extinction(column, i, localext_post)
-         extc(i) = Kw + localext_post
+         IF (bioshade_feedback) THEN
+            CALL aed_light_extinction(column, i, localext_post)
+            extc(i) = Kw + localext_post
+         ELSE
+            extc(i) = Kw
+         ENDIF
       ENDDO
    ENDIF
 
@@ -1276,6 +1379,13 @@ CONTAINS
            !# (4) ZONE COLUMN INITIALISATION
            ! CALL aed_initialize_zone_column(column_sed, zon)
          ENDDO
+         !# On a restart, every zone gets back its own benthic states (K27)
+         IF ( ALLOCATED(zone_ben_restart) ) THEN
+            DO zon=1,MIN(n_zones, SIZE(zone_ben_restart, 2))
+               z_cc(n_vars+1:n_vars+n_vars_ben, 1, zon) = zone_ben_restart(1:n_vars_ben, zon)
+            ENDDO
+            DEALLOCATE(zone_ben_restart)
+         ENDIF
       ENDIF
       reinited = .TRUE.
    END SUBROUTINE re_initialize
@@ -1424,7 +1534,7 @@ CONTAINS
          DO lev=1,wlev
             flux_pel(1:n_vars,lev) = zero_
             DO zon=1,n_zones
-               scale = zone_bed_frac(lev, zon)
+               scale = zshare(lev, zon)   ! this step's shares (calc_zone_areas)
                IF ( scale > zero_ ) flux_pel(1:n_vars,lev) = flux_pel(1:n_vars,lev) + &
                                                        flux_pel_z(1:n_vars,zon) * scale
             ENDDO
@@ -1492,7 +1602,13 @@ CONTAINS
       !# (3) SURFACE FLUXES
       !# Calculate temporal derivatives due to air-water exchange.
       IF (.NOT. ice) THEN !# no surface exchange under ice cover
+         IF ( benthic_mode .GT. 1 ) srf_diag_hz = cc_diag_hz
          CALL aed_calculate_surface(column, wlev)
+         IF ( benthic_mode .GT. 1 ) THEN
+            !# remember the sheet diagnostics the surface routine wrote (K15)
+            srf_diag_set = ( cc_diag_hz /= srf_diag_hz )
+            srf_diag_hz  = cc_diag_hz
+         ENDIF
 
          !# Distribute the fluxes (per m2 of water surface) into the surface
          !# layer: flux * surface area over the TRUE layer volume (GLM layers
@@ -1524,6 +1640,8 @@ SUBROUTINE aed_clean_glm() BIND(C, name=_WQ_CLEAN_GLM)
    IF (ALLOCATED(cc_diag))      DEALLOCATE(cc_diag)
    IF (ALLOCATED(cc_diag_old))  DEALLOCATE(cc_diag_old)
    IF (ALLOCATED(cc_diag_hz))   DEALLOCATE(cc_diag_hz)
+   IF (ALLOCATED(srf_diag_hz))  DEALLOCATE(srf_diag_hz)
+   IF (ALLOCATED(srf_diag_set)) DEALLOCATE(srf_diag_set)
    IF (ALLOCATED(z_prev))       DEALLOCATE(z_prev)
 
    IF (ALLOCATED(ws))           DEALLOCATE(ws)
@@ -1578,7 +1696,9 @@ SUBROUTINE update_light(column, nlev)
 
       par(i) = par(i+1) * EXP( -(Kw + localext_up) * dz(i+1) )
 
-      IF (bioshade_feedback) extc(i) = Kw + localext
+      !# AED's own light uses the full extinction; whether GLM's heating sees it
+      !# (bioshade_feedback) is decided after the step, in do_glm_aed
+      extc(i) = Kw + localext
    ENDDO
 END SUBROUTINE update_light
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -1873,5 +1993,121 @@ SUBROUTINE aed_get_var_names(wbuf, wlen, bbuf, blen) BIND(C, name="aed_get_var_n
 END SUBROUTINE aed_get_var_names
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
+
+!###############################################################################
+SUBROUTINE aed_get_zone_ben(nben, nzones, buf, ok) BIND(C, name="aed_get_zone_ben")
+!-------------------------------------------------------------------------------
+! Per-zone benthic (sheet) states for the restart file (K27).
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   CINTEGER,INTENT(in)  :: nben, nzones
+   AED_REAL,INTENT(out) :: buf(nben, nzones)
+   CINTEGER,INTENT(out) :: ok
+!-------------------------------------------------------------------------------
+!BEGIN
+   ok = 0
+   IF ( .NOT. ALLOCATED(z_cc) ) RETURN
+   IF ( nben /= n_vars_ben .OR. SIZE(z_cc, 3) < nzones ) RETURN
+   buf = z_cc(n_vars+1:n_vars+n_vars_ben, 1, 1:nzones)
+   ok = 1
+END SUBROUTINE aed_get_zone_ben
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+SUBROUTINE aed_set_zone_ben(nben, nzones, buf, ok) BIND(C, name="aed_set_zone_ben")
+!-------------------------------------------------------------------------------
+! Hold restart per-zone benthic states until re_initialize has reset the zones.
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   CINTEGER,INTENT(in)  :: nben, nzones
+   AED_REAL,INTENT(in)  :: buf(nben, nzones)
+   CINTEGER,INTENT(out) :: ok
+!-------------------------------------------------------------------------------
+!BEGIN
+   ok = 0
+   IF ( nben /= n_vars_ben ) RETURN
+   IF ( ALLOCATED(zone_ben_restart) ) DEALLOCATE(zone_ben_restart)
+   ALLOCATE(zone_ben_restart(nben, nzones))
+   zone_ben_restart = buf
+   ok = 1
+END SUBROUTINE aed_set_zone_ben
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+
+!###############################################################################
+SUBROUTINE setup_deposition()
+!-------------------------------------------------------------------------------
+! Once: decide whether deposition is delivered (zones on and some module has
+! declared a route), and map the routes (AED variable ids) onto this coupler's
+! water (v) and benthic (b, row n_vars+b of z_cc) indices (K19, K20).
+!-------------------------------------------------------------------------------
+!LOCALS
+   INTEGER :: i, v, b, r, src, tgt
+   AED_REAL :: sc
+   INTEGER,DIMENSION(:),ALLOCATABLE :: v_of, b_of
+   TYPE(aed_variable_t),POINTER :: tv
+!-------------------------------------------------------------------------------
+!BEGIN
+   dep_set = .TRUE.
+   dep_on = benthic_mode > 1 .AND. aed_n_deposition_routes() > 0
+   IF ( .NOT. dep_on ) RETURN
+
+   ALLOCATE(v_of(n_aed_vars), b_of(n_aed_vars)) ; v_of = 0 ; b_of = 0
+   v = 0 ; b = 0
+   DO i = 1, n_aed_vars
+      IF ( aed_get_var(i, tv) ) THEN
+         IF ( tv%var_type == V_STATE ) THEN
+            IF ( tv%sheet ) THEN
+               b = b + 1 ; b_of(i) = b
+            ELSE
+               v = v + 1 ; v_of(i) = v
+            ENDIF
+         ENDIF
+      ENDIF
+   ENDDO
+   ALLOCATE(rt_v(aed_n_deposition_routes()), rt_b(aed_n_deposition_routes()), rt_s(aed_n_deposition_routes()))
+   n_rt = 0
+   DO r = 1, aed_n_deposition_routes()
+      CALL aed_get_deposition_route(r, src, tgt, sc)
+      IF ( v_of(src) > 0 .AND. b_of(tgt) > 0 ) THEN
+         n_rt = n_rt + 1 ; rt_v(n_rt) = v_of(src) ; rt_b(n_rt) = b_of(tgt) ; rt_s(n_rt) = sc
+      ENDIF
+   ENDDO
+   dep_on = n_rt > 0
+   IF ( dep_on ) THEN
+      ALLOCATE(dep_lay(n_vars, SIZE(cc, 2))) ; dep_lay = zero_
+      CALL aed_set_host_deposition(.TRUE.)
+   ENDIF
+   DEALLOCATE(v_of, b_of)
+END SUBROUTINE setup_deposition
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+LOGICAL FUNCTION is_rate_unit(units)
+!-------------------------------------------------------------------------------
+! True if a diagnostic's units are per time (a rate or flux, e.g. mmol/m2/d,
+! mmol N/m3/day, mg C m-3 d-1, umol/m2/s). Used to average such diagnostics over
+! AED sub-steps (known issue K18); other diagnostics keep their end-of-step value.
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   CHARACTER(len=*),INTENT(in) :: units
+!LOCALS
+   CHARACTER(len=LEN(units)) :: u
+   INTEGER :: i, c
+!-------------------------------------------------------------------------------
+!BEGIN
+   u = units
+   DO i = 1, LEN(u)   !# lower case
+      c = ICHAR(u(i:i))
+      IF ( c >= ICHAR('A') .AND. c <= ICHAR('Z') ) u(i:i) = CHAR(c + 32)
+   ENDDO
+   is_rate_unit = INDEX(u, '/d') > 0 .OR. INDEX(u, 'd-1') > 0 .OR. &
+                  INDEX(u, '/s') > 0 .OR. INDEX(u, 's-1') > 0 .OR. &
+                  INDEX(u, '/h') > 0 .OR. INDEX(u, '/yr') > 0
+END FUNCTION is_rate_unit
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 END MODULE glm_aed

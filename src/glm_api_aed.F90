@@ -298,6 +298,7 @@ SUBROUTINE api_set_glm_env()
    TYPE(aed_env_t) :: env(1)
 
    PROCEDURE(aed_mobility_fn_t),POINTER :: doMobilityP
+   PROCEDURE(aed_mobility_dep_fn_t),POINTER :: doMobilityDepP
 !
 !-------------------------------------------------------------------------------
 !BEGIN
@@ -455,6 +456,9 @@ SUBROUTINE api_set_glm_env()
 
    doMobilityP => doMobilityF
    CALL aed_set_mobility_fn(doMobilityP)
+   !# settling that also reports deposition, delivered to the zones (K19, K20)
+   doMobilityDepP => doMobilityDepF
+   CALL aed_set_mobility_dep_fn(doMobilityDepP)
 END SUBROUTINE api_set_glm_env
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
@@ -619,6 +623,28 @@ SUBROUTINE doMobilityF(N,dt,h,A,ww,min_C,mcc)
 !  CALL doMobility(N,dt,h,A,ww,min_C,mcc)
    CALL doMobility(N,dt,h,area,lvol,ww,min_C,mcc)
 END SUBROUTINE doMobilityF
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+SUBROUTINE doMobilityDepF(N,dt,h,A,ww,min_C,mcc,dep)
+!-------------------------------------------------------------------------------
+! As doMobilityF, also adding to dep what each layer deposits on its bed strip
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   CINTEGER,INTENT(in)    :: N       !# number of vertical layers
+   AED_REAL,INTENT(in)    :: dt      !# time step (s)
+   AED_REAL,INTENT(in)    :: h(:)    !# layer thicknesses (m)
+   AED_REAL,INTENT(in)    :: A(:)    !# layer areas (m2)
+   AED_REAL,INTENT(in)    :: ww(:)   !# vertical speed (m/s)
+   AED_REAL,INTENT(in)    :: min_C   !# minimum allowed cell concentration
+   AED_REAL,INTENT(inout) :: mcc(:)  !# cell concentration
+   AED_REAL,INTENT(inout) :: dep(:)  !# deposited mass per layer (mmol)
+!-------------------------------------------------------------------------------
+!BEGIN
+   _UNUSED(A)
+   CALL doMobilityDep(N,dt,h,area,lvol,ww,min_C,mcc,dep)
+END SUBROUTINE doMobilityDepF
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 
@@ -1094,6 +1120,111 @@ SUBROUTINE api_get_var_names(wbuf, wlen, bbuf, blen) BIND(C, name="api_get_var_n
    wlen = w
    blen = b
 END SUBROUTINE api_get_var_names
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+SUBROUTINE api_get_rng_state(n, buf, iset, gset) BIND(C, name="api_get_rng_state")
+!-------------------------------------------------------------------------------
+! Return the intrinsic Fortran RNG state (random_seed GET returns the live state,
+! which PUT restores exactly) and the Gaussian variate gasdev holds over between
+! calls, so the ABM's random draws continue across a restart (K30).
+! On entry n is the capacity of buf; on exit the number of elements written,
+! or -(size needed) if buf is too small.
+!-------------------------------------------------------------------------------
+   USE mGf90, ONLY : gasdev_get_state
+!ARGUMENTS
+   CINTEGER,INTENT(inout) :: n
+   CINTEGER,INTENT(out)   :: buf(*)
+   CINTEGER,INTENT(out)   :: iset
+   AED_REAL,INTENT(out)   :: gset
+!LOCALS
+   INTEGER :: sz, is
+   INTEGER,ALLOCATABLE :: st(:)
+   DOUBLE PRECISION :: gs
+!
+!-------------------------------------------------------------------------------
+!BEGIN
+   CALL random_seed(size = sz)
+   IF ( sz > n ) THEN ; n = -sz ; RETURN ; ENDIF
+   ALLOCATE(st(sz))
+   CALL random_seed(get = st)
+   buf(1:sz) = st
+   DEALLOCATE(st)
+   n = sz
+   CALL gasdev_get_state(is, gs)
+   iset = is ; gset = gs
+END SUBROUTINE api_get_rng_state
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+SUBROUTINE api_set_rng_state(n, buf, iset, gset, ok) BIND(C, name="api_set_rng_state")
+!-------------------------------------------------------------------------------
+! Restore the state saved by api_get_rng_state. ok = 0 (nothing changed) if n is
+! not this compiler's RNG state size, e.g. a restart file from another build.
+!-------------------------------------------------------------------------------
+   USE mGf90, ONLY : gasdev_set_state
+!ARGUMENTS
+   CINTEGER,INTENT(in)  :: n
+   CINTEGER,INTENT(in)  :: buf(*)
+   CINTEGER,INTENT(in)  :: iset
+   AED_REAL,INTENT(in)  :: gset
+   CINTEGER,INTENT(out) :: ok
+!LOCALS
+   INTEGER :: sz
+   INTEGER,ALLOCATABLE :: st(:)
+!
+!-------------------------------------------------------------------------------
+!BEGIN
+   CALL random_seed(size = sz)
+   ok = 0
+   IF ( sz /= n ) RETURN
+   ALLOCATE(st(sz))
+   st = buf(1:sz)
+   CALL random_seed(put = st)
+   DEALLOCATE(st)
+   CALL gasdev_set_state(INT(iset), DBLE(gset))
+   ok = 1
+END SUBROUTINE api_set_rng_state
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+SUBROUTINE api_get_zone_ben(nben, nzones, buf, ok) BIND(C, name="api_get_zone_ben")
+!-------------------------------------------------------------------------------
+! Per-zone benthic (sheet) states for the restart file (K27): z_cc_hz.
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   CINTEGER,INTENT(in)  :: nben, nzones
+   AED_REAL,INTENT(out) :: buf(nben, nzones)
+   CINTEGER,INTENT(out) :: ok
+!-------------------------------------------------------------------------------
+!BEGIN
+   ok = 0
+   IF ( .NOT. ALLOCATED(z_cc_hz) ) RETURN
+   IF ( SIZE(z_cc_hz, 1) < nben .OR. SIZE(z_cc_hz, 2) < nzones ) RETURN
+   buf = z_cc_hz(1:nben, 1:nzones)
+   ok = 1
+END SUBROUTINE api_get_zone_ben
+!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+SUBROUTINE api_set_zone_ben(nben, nzones, buf, ok) BIND(C, name="api_set_zone_ben")
+!-------------------------------------------------------------------------------
+! Hand restart per-zone benthic states to aed_api, which applies them after its
+! first-step zone initialisation (K27).
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   CINTEGER,INTENT(in)  :: nben, nzones
+   AED_REAL,INTENT(in)  :: buf(nben, nzones)
+   CINTEGER,INTENT(out) :: ok
+!-------------------------------------------------------------------------------
+!BEGIN
+   CALL aed_set_zone_ben_restart(INT(nben), INT(nzones), buf)
+   ok = 1
+END SUBROUTINE api_set_zone_ben
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 END MODULE glm_api_aed
