@@ -187,6 +187,13 @@ for file in $FILES ; do
   done
 done
 
+for lib in ${PKG}.app/Contents/MacOS/*.dylib ; do
+   codesign --force --sign - "$lib" || exit 1
+done
+codesign --force --sign - ${PKG}.app/Contents/MacOS/${PKG} || exit 1
+codesign --force --sign - ${PKG}.app || exit 1
+codesign --verify --deep --strict ${PKG}.app || exit 1
+
 zip -r ${PKG}_${VERSION}_macos_${MOSNAME}.zip ${PKG}.app # ${PKG}
 
 exit 0
