@@ -204,23 +204,28 @@ AED_REAL cloud_from_bird(AED_REAL GHI, AED_REAL Solar)
 #define a   0.66182
 #define b  (-1.5236)
 #define c   0.98475
+#define GHI_MIN 50.   // W/m2: below this (night, low sun) the SW ratio is unreliable
 
+    static AED_REAL last_cloud = 0.5;  // cloud carried through the night
     AED_REAL f_C;          // Fraction of clear sky solar radiation
-    AED_REAL cloud = 0.;   // Cloud cover as fraction of one
+    AED_REAL cloud;        // Cloud cover as fraction of one
     AED_REAL tmp;
 
-    if (Solar > 0. && GHI > 0.)
-        f_C = Solar / GHI;
-    else
-        f_C = 1;  //Night assume CC = 1}
+    // Night or very low sun: keep the last daytime estimate, don't assume clear sky
+    if (GHI < GHI_MIN)
+        return last_cloud;
+
+    f_C = (Solar > 0.) ? Solar / GHI : 0.;
 
     tmp = (b * b) - 4 * a * (c - f_C);
-    if  (tmp > 0)   // Assume fully clouded if f_C <<<< 1
-        cloud = (-b - sqrt(tmp)) / 2 * a;
-    else
+    if  (tmp > 0)   // smaller root of a*cloud^2 + b*cloud + (c - f_C) = 0
+        cloud = (-b - sqrt(tmp)) / (2 * a);
+    else            // f_C below the curve's minimum (~0.108): fully clouded
         cloud = 1.;
 
     if (cloud < 0.) cloud = 0.;
+    if (cloud > 1.) cloud = 1.;
 
+    last_cloud = cloud;
     return cloud;
 }
