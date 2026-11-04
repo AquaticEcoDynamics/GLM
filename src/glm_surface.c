@@ -495,8 +495,13 @@ void do_surface_thermodynamics(int jday, int iclock, int LWModel,
         //  1. PAR amount in "deep water" area
         heat[surfLayer] = Lake[surfLayer-1].LayerArea * (Lake[surfLayer].Light - Lake[surfLayer-1].Light);
         //  2. PAR amount in "littoral water" area
+        //     (1 - MIN(1, sed_reflectivity)) is the fraction of flank bed shortwave
+        //     absorbed by the sediment, so this term removes that fraction from the
+        //     water-column heat source. The clamp is a defensive guard: sed_reflectivity
+        //     should already be in [0, 1]. Previously this used MAX, which forced the
+        //     absorbed fraction to zero and sent all flank bed shortwave into the water.
         heat[surfLayer] = heat[surfLayer] + (flankArea * Lake[surfLayer].Light)
-              - (flankArea * (1.-MAX(1.,sed_reflectivity[0])) * Lake[surfLayer-1].Light);
+              - (flankArea * (1.-MIN(1.,sed_reflectivity[0])) * Lake[surfLayer-1].Light);
         //  3. NIR/UV amount in "deep water" area
         heat[surfLayer] = heat[surfLayer] + Lake[surfLayer-1].LayerArea * (NotPARLight_s - NotPARLight_sm1);
     } else {
@@ -507,8 +512,9 @@ void do_surface_thermodynamics(int jday, int iclock, int LWModel,
         heat[surfLayer] = heat[surfLayer] + (flankArea * Lake[surfLayer].Light);
     }
     //  4. NIR/UV amount in "littoral water" area
+    //     Same MIN clamp as for PAR on line ~499.
     heat[surfLayer] = heat[surfLayer] + (flankArea * NotPARLight_s)
-          - (flankArea * (1.-MAX(1.,sed_reflectivity[0])) * NotPARLight_sm1);
+          - (flankArea * (1.-MIN(1.,sed_reflectivity[0])) * NotPARLight_sm1);
 
 //    heat[surfLayer] = heat[surfLayer] + flankArea * (NotPARLight_s - (1.-MAX(1.,sed_reflectivity[0]))*NotPARLight_sm1);
 //    heat[surfLayer] = Lake[surfLayer-1].LayerArea * (Lake[surfLayer].Light - (1.-MAX(1.,sed_reflectivity[0]))*Lake[surfLayer-1].Light) ;
