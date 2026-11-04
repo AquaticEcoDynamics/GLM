@@ -154,7 +154,7 @@ void write_glm_restart(const char *fn)
     int nben = (wq_calc && Num_WQ_Ben > 0) ? Num_WQ_Ben : 1;
     RST_CHECK(nc_def_dim(ncid, "num_wq_ben",  nben,        &dim_wqben));
     /* Pelagic diagnostics (WQD_Vars / cc_diag). cc_diag is not zeroed between
-     * timesteps (see glm_aed.F90), so zavg diagnostics such as ch4_ebb_dsfv
+     * timesteps (see glm_aed.F90), so zavg diagnostics such as ch4_bub_src
      * carry state across steps and must be saved for a bit-for-bit restart. */
     int nwqd = (wq_calc && Num_WQD_Vars > 0) ? Num_WQD_Vars : 1;
     RST_CHECK(nc_def_dim(ncid, "num_wqd_vars", nwqd,       &dim_wqdvars));

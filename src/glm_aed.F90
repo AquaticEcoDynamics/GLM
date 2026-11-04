@@ -915,7 +915,7 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
 
    ! Per-variable rezero — matches API path (aed_api.F90 aed_run_model, lines 1385-1397).
    ! Each diagnostic is registered with a `rezero` flag (default .TRUE.).  Vars flagged
-   ! rezero=.FALSE. (e.g. CH4_ch4_ebb_dsfv, aed_methane.F90:387) must persist across
+   ! rezero=.FALSE. (e.g. CH4_ch4_bub_src, aed_methane.F90:403) must persist across
    ! timesteps; every other diagnostic should be cleared here so its value reflects only
    ! the current timestep.  The previous "!cc_diag = 0." blanket-off protected the zavg
    ! ones but left stale values in per-timestep 3D diagnostics such as BUB_Cbg_Wch4_*,
@@ -939,7 +939,7 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
    cc_diag_old = cc_diag
    ! ---- ORIGINAL (growth-only remap; revert by re-enabling this block) ----
    ! Only remapped when layers were ADDED (wlev > wlev_prev); left persisted zavg
-   ! diagnostics (e.g. ch4_ebb_dsfv) on a stale grid during drawdown (wlev shrinking)
+   ! diagnostics (e.g. ch4_bub_src) on a stale grid during drawdown (wlev shrinking)
    ! and same-count reshapes. Replaced by the general remap below.
    !IF (wlev > wlev_prev .AND. wlev_prev > 0) THEN
    !   j_d = 0
@@ -976,7 +976,7 @@ SUBROUTINE aed_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
    !   ENDDO
    !ENDIF
    ! ---- GENERAL remap: grow, SHRINK (drawdown), or same-count reshape (mixing). ----
-   ! Only remap CH4_ch4_ebb_dsfv (bubble flux diagnostic) which needs persistence across grid changes.
+   ! Only remap CH4_ch4_bub_src (bubble flux diagnostic) which needs persistence across grid changes.
    ! Other zavg diagnostics should not be interpolated during grid changes as they may represent
    ! intensive properties that shouldn't be linearly remapped (revert to old selective approach).
    grid_changed = ( wlev /= wlev_prev )
