@@ -1172,7 +1172,7 @@ void init_glm(int *jstart, char *outp_dir, char *outp_fn, int *nsave)
         }
         //# plan area at each zone top, from the same table interpolation as
         //# the layer areas: zone shares of a layer's bed use these (zone_frac)
-        for (i = 0; i < n_zones; i++) theZones[i].ztop_area = area_at_height(theZones[i].zheight);
+        for (i = 0; i < n_zones; i++) theZones[i].ztop_area = area_at_height(MIN(theZones[i].zheight, MaxHeight));
     }
 
     /**************************************************************************

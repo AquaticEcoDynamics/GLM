@@ -64,6 +64,7 @@ MODULE glm_zones
    !# indices (into x_diag) of the zone-averaged (zavg) non-sheet diagnostics
    INTEGER,DIMENSION(:),ALLOCATABLE :: zavg_idx
    INTEGER,DIMENSION(:),ALLOCATABLE :: bflux_idx   !# bflux layer diagnostics (K88)
+   INTEGER,DIMENSION(:),ALLOCATABLE :: zsum_idx    !# zsum layer diagnostics
 
    AED_REAL,DIMENSION(:),POINTER :: zone_heights
    INTEGER :: nvars, nbenv, nvdiag, nvdiag_hz
@@ -268,6 +269,8 @@ SUBROUTINE copy_to_zone(x_cc, x_diag, wlev)
          theZones(zon)%zlayer_stress = theZones(zon)%zlayer_stress + w * theLake(lev)%LayerStress
       ENDDO
    ENDDO
+   !# zsum diagnostics: the zone copy holds only what its sediment routine adds
+   IF ( ALLOCATED(zsum_idx) ) z_diag(zsum_idx, :, :) = 0.
 
    theZones%zdz = 0.
    surf = lheights(wlev)
@@ -400,6 +403,34 @@ SUBROUTINE copy_from_zone(n_aed_vars, x_cc, x_diag, x_diag_hz, wlev)
       ENDDO
    ENDIF
 
+   !# Summed diagnostics (zsum, e.g. PHY_gpp with MPB): add each zone's part to the layers
+   IF ( .NOT. ALLOCATED(zsum_idx) ) THEN
+      ALLOCATE(zsum_idx(n_aed_vars)) ; k = 0 ; j = 0
+      DO i=1,n_aed_vars
+         IF ( aed_get_var(i, tvar) ) THEN
+            IF ( tvar%var_type == V_DIAGNOSTIC .AND. .NOT. tvar%sheet ) THEN
+               j = j + 1
+               IF ( tvar%zsum ) THEN ; k = k + 1 ; zsum_idx(k) = j ; ENDIF
+            ENDIF
+         ENDIF
+      ENDDO
+      zsum_idx = zsum_idx(1:k)
+   ENDIF
+   IF ( SIZE(zsum_idx) > 0 ) THEN
+      DO lev=1,wlev
+         IF ( theLake(lev)%LayerVol <= 0. ) CYCLE
+         ring = theLake(lev)%LayerArea ; IF ( lev > 1 ) ring = ring - theLake(lev-1)%LayerArea
+         DO k=1,SIZE(zsum_idx)
+            j = zsum_idx(k)
+            DO zon=1,n_zones
+               scale = zshare(lev,zon)
+               IF ( scale > 0. ) x_diag(j, lev) = x_diag(j, lev) + &
+                  z_diag(j, zon, zon) * theZones(zon)%zdz * scale * ring / theLake(lev)%LayerVol
+            ENDDO
+         ENDDO
+      ENDDO
+   ENDIF
+
    ! Set single-value (lake-wide) sheet diagnostics to the mean of the zones,
    ! weighted by area. Re-zero only the rezero=.TRUE. sheet diagnostics here:
    ! aed_run_model/aed_run_column also calls aed_calculate_riparian once,
@@ -410,7 +441,7 @@ SUBROUTINE copy_from_zone(n_aed_vars, x_cc, x_diag, x_diag_hz, wlev)
    ! it, silently doubling every zone-averaged, rezero=.TRUE. sheet diagnostic
    ! (e.g. aed_environ's ENV_air_temp, ENV_wind_speed, ENV_humidity, ...)
    ! whenever benthic zones are active. rezero=.FALSE. diagnostics (e.g. CGM
-   ! running averages, ch4_ebb_dsfv) are deliberately left untouched here -
+   ! running averages, ch4_bub_src) are deliberately left untouched here -
    ! this loop's accumulation across timesteps is how they are meant to persist.
    area = SUM(theZones(1:n_zones)%zarea)
    j = 0

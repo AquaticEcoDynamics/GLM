@@ -121,6 +121,7 @@ MODULE glm_api_aed
 
    AED_REAL,DIMENSION(:),ALLOCATABLE,TARGET :: pres
    AED_REAL,DIMENSION(:),ALLOCATABLE,TARGET :: par
+   AED_REAL,DIMENSION(:),ALLOCATABLE,TARGET :: par_bed
    AED_REAL,DIMENSION(:),ALLOCATABLE,TARGET :: uva
    AED_REAL,DIMENSION(:),ALLOCATABLE,TARGET :: uvb
    AED_REAL,DIMENSION(:),ALLOCATABLE,TARGET :: nir
@@ -359,6 +360,10 @@ SUBROUTINE api_set_glm_env()
    IF (status /= 0) STOP 'allocate_memory(): Error allocating (par)'
    par = zero_
 
+   ALLOCATE(par_bed(MaxLayers),stat=status)
+   IF (status /= 0) STOP 'allocate_memory(): Error allocating (par_bed)'
+   par_bed = zero_
+
    ALLOCATE(nir(MaxLayers),stat=status)
    IF (status /= 0) STOP 'allocate_memory(): Error allocating (nir)'
    nir = zero_
@@ -418,6 +423,7 @@ SUBROUTINE api_set_glm_env()
 
    env(1)%extc          => extc
    env(1)%par           => par
+   env(1)%par_bed       => par_bed
    env(1)%nir           => nir
    env(1)%uva           => uva
    env(1)%uvb           => uvb
@@ -731,7 +737,7 @@ SUBROUTINE api_do_glm(wlev)                             BIND(C, name=_WQ_DO_GLM)
                   ENDDO
 
                   !# Conserve the area-integral for persisted zavg flux diags
-                  !# (e.g. ch4_ebb_dsfv, mmol/m2/s). Pointwise height interpolation
+                  !# (e.g. ch4_bub_src, mmol/m2/s). Pointwise height interpolation
                   !# preserves the per-area shape but not Sum(diag*dArea) -- the
                   !# total the bubble module integrates -- so rescale to the
                   !# previous step's total. (rezero=.TRUE. diags are wiped in
@@ -803,6 +809,7 @@ SUBROUTINE api_clean_glm()                           BIND(C, name=_WQ_CLEAN_GLM)
    IF (ALLOCATED(cc_diag_old)) DEALLOCATE(cc_diag_old)
    IF (ALLOCATED(z_prev))      DEALLOCATE(z_prev)
    IF (ALLOCATED(par))        DEALLOCATE(par)
+   IF (ALLOCATED(par_bed))    DEALLOCATE(par_bed)
    IF (ALLOCATED(nir))        DEALLOCATE(nir)
    IF (ALLOCATED(uva))        DEALLOCATE(uva)
    IF (ALLOCATED(uvb))        DEALLOCATE(uvb)
